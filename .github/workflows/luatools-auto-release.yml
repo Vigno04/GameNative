@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
 
-          UPSTREAM_TAG=$(curl -fsSL https://api.github.com/repos/utkarshdalal/GameNative/releases/latest | jq -r '.tag_name')
+          UPSTREAM_TAG=$(gh api repos/utkarshdalal/GameNative/releases/latest --jq '.tag_name' || true)
           if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
             echo "::error::Failed to fetch latest upstream release tag"
             exit 1
