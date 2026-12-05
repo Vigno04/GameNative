@@ -25,9 +25,12 @@ import java.util.zip.ZipOutputStream;
 public final class LuaToolsCloudSync {
 
     private static final String TAG = "LuaToolsCloudSync";
-    public static final String COMPANION_PKG = "com.luatools.companion";
-    public static final Uri COMPANION_BRIDGE_URI =
-            Uri.parse("content://com.luatools.companion.bridge");
+    public static final String CLOUDREDIRECT_PKG = "com.cloudredirect.app";
+    public static final Uri CLOUDREDIRECT_BRIDGE_URI =
+            Uri.parse("content://com.cloudredirect.bridge");
+    // Legacy aliases kept for source compatibility
+    public static final String COMPANION_PKG = CLOUDREDIRECT_PKG;
+    public static final Uri COMPANION_BRIDGE_URI = CLOUDREDIRECT_BRIDGE_URI;
 
     private LuaToolsCloudSync() {}
 
@@ -35,11 +38,23 @@ public final class LuaToolsCloudSync {
         public final File rootDir;
         public final String rootToken;
         public final String subPath;
+        public final String accountId;
+        public final File gseAchievementsFile;
 
         public CloudSaveTarget(File rootDir, String rootToken, String subPath) {
+            this(rootDir, rootToken, subPath, "", null);
+        }
+
+        public CloudSaveTarget(File rootDir, String rootToken, String subPath, String accountId) {
+            this(rootDir, rootToken, subPath, accountId, null);
+        }
+
+        public CloudSaveTarget(File rootDir, String rootToken, String subPath, String accountId, File gseAchievementsFile) {
             this.rootDir = rootDir;
             this.rootToken = rootToken == null ? "" : rootToken;
             this.subPath = subPath == null ? "" : subPath;
+            this.accountId = accountId == null ? "" : accountId;
+            this.gseAchievementsFile = gseAchievementsFile;
         }
 
         public File getTargetDir() {
@@ -47,16 +62,34 @@ public final class LuaToolsCloudSync {
         }
     }
 
-    public static boolean isCompanionInstalled(Context ctx) {
+    private static final String GSE_ACH_ZIP_ENTRY = ".cloudredirect_gse/achievements.json";
+
+    private static String steamId64ToAccountId(String steamId64) {
+        if (steamId64 == null || steamId64.isEmpty()) return "";
+        try {
+            long id64 = Long.parseLong(steamId64.trim());
+            if (id64 > 76561197960265728L) {
+                return String.valueOf(id64 - 76561197960265728L);
+            }
+            if (id64 > 0) return String.valueOf(id64);
+        } catch (NumberFormatException ignored) {}
+        return "";
+    }
+
+    public static boolean isCloudRedirectInstalled(Context ctx) {
         if (ctx == null) return false;
         try {
-            ctx.getPackageManager().getPackageInfo(COMPANION_PKG, 0);
+            ctx.getPackageManager().getPackageInfo(CLOUDREDIRECT_PKG, 0);
             return true;
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         } catch (Exception e) {
             return false;
         }
+    }
+
+    public static boolean isCompanionInstalled(Context ctx) {
+        return isCloudRedirectInstalled(ctx);
     }
 
     /**
@@ -72,10 +105,14 @@ public final class LuaToolsCloudSync {
             String steamId64
     ) {
         String user = (userName == null || userName.isEmpty()) ? "steamuser" : userName;
+        String acctId = steamId64ToAccountId(steamId64);
+        File gseAchFile = (winePrefix != null)
+                ? new File(winePrefix, "drive_c/users/" + user + "/AppData/Roaming/GSE Saves/" + appId + "/achievements.json")
+                : null;
         File fallback = new File(winePrefix,
                 "drive_c/users/" + user + "/AppData/Roaming/GSE Saves/" + appId + "/remote");
         if (ctx == null || winePrefix == null) {
-            return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "");
+            return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "", acctId, gseAchFile);
         }
 
         try {
@@ -86,7 +123,7 @@ public final class LuaToolsCloudSync {
                         : null
                     : null;
             if (savefiles == null) {
-                return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "");
+                return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "", acctId, gseAchFile);
             }
 
             java.util.Iterator<String> keys = savefiles.keys();
@@ -142,6 +179,7 @@ public final class LuaToolsCloudSync {
                             ? steamId64
                             : detectSteamId64Dir(new File(baseDir, prefixRel));
                     if (resolvedId != null && !resolvedId.isEmpty()) {
+                        if (acctId.isEmpty()) acctId = steamId64ToAccountId(resolvedId);
                         relPath = (prefixRel.isEmpty() ? "" : prefixRel + "/")
                                 + resolvedId
                                 + (suffixRel.isEmpty() ? "" : "/" + suffixRel);
@@ -151,13 +189,13 @@ public final class LuaToolsCloudSync {
                 }
                 relPath = relPath.replaceAll("^/+|/+$", "");
                 Log.i(TAG, "Resolved cloud save target for appId=" + appId
-                        + ": root=" + rootToken + " subPath=" + relPath);
-                return new CloudSaveTarget(baseDir, rootToken, relPath);
+                        + ": root=" + rootToken + " subPath=" + relPath + " accountId=" + acctId);
+                return new CloudSaveTarget(baseDir, rootToken, relPath, acctId, gseAchFile);
             }
         } catch (Throwable t) {
             Log.w(TAG, "resolveCloudSaveTarget failed for appId=" + appId + ": " + t.getMessage());
         }
-        return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "");
+        return new CloudSaveTarget(fallback, "%SteamUserBaseStorage%", "", acctId, gseAchFile);
     }
 
     public static File resolveCloudSaveDir(
@@ -193,19 +231,28 @@ public final class LuaToolsCloudSync {
      */
     public static boolean onPreLaunch(Context ctx, int appId, CloudSaveTarget target) {
         if (ctx == null || appId <= 0 || target == null || target.rootDir == null
-                || !isCompanionInstalled(ctx)) {
+                || !isCloudRedirectInstalled(ctx)) {
             return false;
         }
         try {
             Bundle args = new Bundle();
+            args.putString("system", "steam");
+            args.putString("profile", target.accountId);
+            args.putString("account_id", target.accountId);
+            args.putString("game_id", String.valueOf(appId));
             args.putInt("app_id", appId);
             args.putString("source_package", ctx.getPackageName());
             args.putString("root_token", target.rootToken);
             args.putString("sub_path", target.subPath);
 
             Bundle res = ctx.getContentResolver().call(
-                    COMPANION_BRIDGE_URI, "sync_pre_launch", String.valueOf(appId), args);
-            if (res == null || !res.getBoolean("ok", false)) return false;
+                    CLOUDREDIRECT_BRIDGE_URI, "sync_pre_launch", String.valueOf(appId), args);
+            if (res == null || !res.getBoolean("ok", false)) {
+                if (res != null && res.getBoolean("approval_required", false)) {
+                    Log.w(TAG, "GameNative requires approval in CloudRedirect app");
+                }
+                return false;
+            }
             if (res.getBoolean("has_conflict", false) || res.getBoolean("offline", false)) {
                 Log.w(TAG, "onPreLaunch skipped unpack for appId=" + appId
                         + " conflict=" + res.getBoolean("has_conflict", false)
@@ -219,8 +266,8 @@ public final class LuaToolsCloudSync {
                 InputStream in = ctx.getContentResolver().openInputStream(Uri.parse(zipUriStr));
                 if (in != null) {
                     try {
-                        int count = unzipToDir(in, target.rootDir);
-                        Log.i(TAG, "Pre-launch cloud sync unpacked " + count + " file(s) for appId=" + appId);
+                        int count = unzipToDir(in, target.rootDir, target.gseAchievementsFile);
+                        Log.i(TAG, "Pre-launch CloudRedirect v4 unpacked " + count + " file(s) for appId=" + appId);
                     } finally {
                         in.close();
                     }
@@ -238,40 +285,44 @@ public final class LuaToolsCloudSync {
     }
 
     /**
-     * Call after a LuaTools game exits. Packs all files from {@code target.getTargetDir()}
-     * with paths relative to {@code target.rootDir}, streams them to the Companion App,
-     * and uploads them to Google Drive via CloudRedirect.
+     * Call after a Steam game exits. Packs all files from {@code target.getTargetDir()}
+     * with paths relative to {@code target.rootDir}, streams them to CloudRedirect v4,
+     * and uploads them as an immutable snapshot.
      */
     public static boolean onPostExit(Context ctx, int appId, CloudSaveTarget target) {
         if (ctx == null || appId <= 0 || target == null || target.rootDir == null
-                || !isCompanionInstalled(ctx)) {
+                || !isCloudRedirectInstalled(ctx)) {
             return false;
         }
         File scanDir = target.getTargetDir();
         if (!scanDir.isDirectory()) return false;
 
         try {
-            Uri uploadUri = Uri.parse("content://com.luatools.companion.bridge/cloud_in/" + appId);
+            Uri uploadUri = Uri.parse("content://com.cloudredirect.bridge/cloud_in/steam/" + appId);
             OutputStream out = ctx.getContentResolver().openOutputStream(uploadUri, "wt");
             if (out == null) return false;
             int count;
             try {
-                count = zipDirToStream(target.rootDir, scanDir, out);
+                count = zipDirToStream(target.rootDir, scanDir, target.gseAchievementsFile, out);
             } finally {
                 out.close();
             }
             if (count <= 0) return false;
 
             Bundle args = new Bundle();
+            args.putString("system", "steam");
+            args.putString("profile", target.accountId);
+            args.putString("account_id", target.accountId);
+            args.putString("game_id", String.valueOf(appId));
             args.putInt("app_id", appId);
             args.putString("source_package", ctx.getPackageName());
             args.putBoolean("has_zip", true);
             args.putString("root_token", target.rootToken);
             args.putString("sub_path", target.subPath);
             Bundle res = ctx.getContentResolver().call(
-                    COMPANION_BRIDGE_URI, "sync_post_exit", String.valueOf(appId), args);
+                    CLOUDREDIRECT_BRIDGE_URI, "sync_post_exit", String.valueOf(appId), args);
             boolean ok = res != null && res.getBoolean("ok", false);
-            Log.i(TAG, "Post-exit cloud upload appId=" + appId + " files=" + count + " ok=" + ok);
+            Log.i(TAG, "Post-exit CloudRedirect v4 upload appId=" + appId + " files=" + count + " ok=" + ok);
             return ok;
         } catch (Exception e) {
             Log.w(TAG, "onPostExit failed for appId=" + appId + ": " + e.getMessage());
@@ -279,7 +330,7 @@ public final class LuaToolsCloudSync {
         }
     }
 
-    private static int unzipToDir(InputStream in, File destDir) throws Exception {
+    private static int unzipToDir(InputStream in, File destDir, File gseAchFile) throws Exception {
         int count = 0;
         String canonicalDest = destDir.getCanonicalPath() + File.separator;
         ZipInputStream zis = new ZipInputStream(in);
@@ -288,6 +339,22 @@ public final class LuaToolsCloudSync {
         while ((entry = zis.getNextEntry()) != null) {
             String name = entry.getName().replace('\\', '/');
             if (name.isEmpty() || name.startsWith("/") || name.contains("..")) continue;
+            if (name.equals(GSE_ACH_ZIP_ENTRY)) {
+                if (gseAchFile != null && !entry.isDirectory()) {
+                    File p = gseAchFile.getParentFile();
+                    if (p != null && !p.exists()) p.mkdirs();
+                    FileOutputStream fos = new FileOutputStream(gseAchFile);
+                    try {
+                        int r;
+                        while ((r = zis.read(buf)) != -1) fos.write(buf, 0, r);
+                    } finally {
+                        fos.close();
+                    }
+                    count++;
+                }
+                zis.closeEntry();
+                continue;
+            }
             File outFile = new File(destDir, name);
             if (!outFile.getCanonicalPath().startsWith(canonicalDest)) continue;
             if (entry.isDirectory()) {
@@ -318,9 +385,22 @@ public final class LuaToolsCloudSync {
         f.delete();
     }
 
-    private static int zipDirToStream(File rootDir, File scanDir, OutputStream out) throws Exception {
+    private static int zipDirToStream(File rootDir, File scanDir, File gseAchFile, OutputStream out) throws Exception {
         ZipOutputStream zos = new ZipOutputStream(out);
         int count = addDirToZip(rootDir, scanDir, zos);
+        if (gseAchFile != null && gseAchFile.isFile()) {
+            zos.putNextEntry(new ZipEntry(GSE_ACH_ZIP_ENTRY));
+            byte[] buf = new byte[8192];
+            FileInputStream fis = new FileInputStream(gseAchFile);
+            try {
+                int r;
+                while ((r = fis.read(buf)) != -1) zos.write(buf, 0, r);
+            } finally {
+                fis.close();
+            }
+            zos.closeEntry();
+            count++;
+        }
         zos.finish();
         zos.flush();
         return count;
