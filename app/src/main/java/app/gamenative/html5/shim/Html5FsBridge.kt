@@ -7,6 +7,13 @@ import app.gamenative.html5.isGnTempName
 import app.gamenative.html5.writeBytesAtomic
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import org.json.JSONArray
 import org.json.JSONObject
 import timber.log.Timber
@@ -25,9 +32,14 @@ class Html5FsBridge(
     // those map under drive_c, where Steam UFS / GOG cloud sync read them. only C: is accepted.
     // null (no wine prefix) rejects all Windows-absolute paths.
     private val wineDriveC: File? = null,
+    // relative READS fall back here when the sandbox misses. a Steam NW.js sandbox is the cloud save dir, but
+    // the game still reads its own files relative to the install dir, its cwd on desktop (CrossCode lists
+    // assets/extension/ to find its DLC). writes never land here.
+    private val installRoot: File? = null,
 ) {
     private val sandboxCanonical: String by lazy { sandboxRoot.canonicalPath }
     private val wineDriveCCanonical: String? by lazy { wineDriveC?.canonicalPath }
+    private val installCanonical: String? by lazy { installRoot?.canonicalPath }
 
     @JavascriptInterface
     fun writeFile(relPath: String, content: String, encoding: String): Boolean {
@@ -46,7 +58,7 @@ class Html5FsBridge(
     @JavascriptInterface
     fun readFile(relPath: String, encoding: String): String? {
         return runCatching {
-            val f = withinSandbox(relPath) ?: run {
+            val f = readable(relPath) ?: run {
                 Timber.tag(TAG).d("readFile UNRESOLVED relPath=%s", relPath)
                 return@runCatching null
             }
@@ -61,7 +73,7 @@ class Html5FsBridge(
     @JavascriptInterface
     fun exists(relPath: String): Boolean {
         return runCatching {
-            val f = withinSandbox(relPath) ?: return@runCatching false
+            val f = readable(relPath) ?: return@runCatching false
             val ok = f.exists()
             // in fsBridgeOnly mode misses no longer show as console 404s, so log them here.
             // expected for empty save slots, suspicious for asset-shaped paths.
@@ -81,11 +93,47 @@ class Html5FsBridge(
         }.getOrDefault(false)
     }
 
+    // fs.rm / rmSync. never follows a link out of the tree (walkFileTree doesn't by default) and never removes a
+    // mapping root itself.
+    @JavascriptInterface
+    fun rm(relPath: String, recursive: Boolean): Boolean {
+        onFsUsage()
+        return runCatching {
+            val f = withinSandbox(relPath) ?: return@runCatching false
+            val canon = f.canonicalPath
+            if (canon == sandboxCanonical || canon == wineDriveCCanonical) return@runCatching false
+            val path = f.toPath()
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return@runCatching false
+            if (!recursive || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                Files.delete(path)
+                return@runCatching true
+            }
+            Files.walkFileTree(
+                path,
+                object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        Files.delete(file)
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                        if (exc != null) throw exc
+                        Files.delete(dir)
+                        return FileVisitResult.CONTINUE
+                    }
+                },
+            )
+            true
+        }.onFailure {
+            Timber.tag(TAG).w(it, "rm failed containerId=%s relPath=%s", containerId, relPath)
+        }.getOrDefault(false)
+    }
+
     // deliberately minimal -- never leak the absolute path.
     @JavascriptInterface
     fun stat(relPath: String): String {
         return runCatching {
-            val f = withinSandbox(relPath) ?: return@runCatching jsonErr("path rejected")
+            val f = readable(relPath) ?: return@runCatching jsonErr("path rejected")
             if (!f.exists()) return@runCatching jsonErr("ENOENT")
             JSONObject().apply {
                 put("size", f.length())
@@ -119,16 +167,19 @@ class Html5FsBridge(
                 Timber.tag(TAG).d("readdir UNRESOLVED relPath=%s", relPath)
                 return@runCatching "[]"
             }
-            val exists = f.exists()
-            val isDir = exists && f.isDirectory
-            if (!isDir) {
-                Timber.tag(TAG).d(
-                    "readdir relPath=%s -> abs=%s exists=%s isDir=%s",
-                    relPath, f.absolutePath, exists, isDir,
-                )
+            // the sandbox shadows the install dir as in readable(): a sandbox FILE hides an install dir, so
+            // readdir agrees with stat.
+            val installDir = if (f.exists() && !f.isDirectory) null else installFallback(relPath)?.takeIf { it.isDirectory }
+            if (!f.isDirectory && installDir == null) {
+                Timber.tag(TAG).d("readdir relPath=%s -> abs=%s exists=%s", relPath, f.absolutePath, f.exists())
                 return@runCatching "[]"
             }
-            val names = f.list()?.filterNot(::isGnTempName)?.sorted().orEmpty()
+            // union of both roots. an install name that differs from a sandbox name only in case would resolve to
+            // the sandbox entry anyway, so it's dropped; case variants within one root stay distinct.
+            val sandboxNames = if (f.isDirectory) f.list()?.toList().orEmpty() else emptyList()
+            val shadowed = sandboxNames.mapTo(HashSet()) { it.lowercase() }
+            val installNames = installDir?.list()?.filterNot { it.lowercase() in shadowed }.orEmpty()
+            val names = (sandboxNames + installNames).filterNot(::isGnTempName).distinct().sorted()
             val arr = JSONArray()
             names.forEach { arr.put(it) }
             arr.toString()
@@ -217,6 +268,22 @@ class Html5FsBridge(
             return null
         }
         return resolveUnderRoot(sandboxRoot, sandboxCanonical, relPath, relPath)
+    }
+
+    private fun readable(relPath: String): File? {
+        val f = withinSandbox(relPath) ?: return null
+        if (f.exists()) return f
+        return installFallback(relPath)?.takeIf { it.exists() } ?: f
+    }
+
+    // relative paths only: Windows-absolute paths already name their own location.
+    private fun installFallback(relPath: String): File? {
+        val root = installRoot ?: return null
+        val rootCanonical = installCanonical ?: return null
+        if (rootCanonical == sandboxCanonical) return null
+        val normalized = relPath.replace('\\', '/')
+        if (normalized.startsWith("/") || WINDOWS_ABSOLUTE.matches(normalized)) return null
+        return resolveUnderRoot(root, rootCanonical, relPath, relPath)
     }
 
     // displayPath is the caller's original path, for logs (relPath may have lost its drive letter).
