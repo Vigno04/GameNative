@@ -77,12 +77,18 @@ jobs:
           UPSTREAM_COMMIT=$(git rev-list -n 1 "refs/remotes/upstream/tags/${UPSTREAM_TAG}")
           if git merge-base --is-ancestor "${UPSTREAM_COMMIT}" HEAD; then
             echo "Upstream ${UPSTREAM_TAG} (${UPSTREAM_COMMIT}) is already merged in HEAD."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
           else
-            if ! git merge --no-edit "${UPSTREAM_COMMIT}"; then
+            if ! git merge --no-commit --no-ff "${UPSTREAM_COMMIT}"; then
               echo "Merge conflict detected; resolving with -X ours..."
               git merge --abort
-              git merge --no-edit -X ours "${UPSTREAM_COMMIT}"
+              git merge --no-commit --no-ff -X ours "${UPSTREAM_COMMIT}"
             fi
+            # GITHUB_TOKEN cannot push commits that modify .github/workflows/*
+            git rm -rf --ignore-unmatch .github/workflows
+            git checkout HEAD -- .github/workflows
+            git commit --no-edit
+            echo "merged=true" >> "$GITHUB_OUTPUT"
           fi
           echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -165,7 +171,7 @@ jobs:
           cd dist && sha256sum *.apk > SHA256SUMS.txt
 
       - name: Push merged branch
-        if: steps.upstream.outputs.should_build == 'true' && steps.upstream.outputs.upstream_tag != ''
+        if: steps.upstream.outputs.should_build == 'true' && steps.merge.outputs.merged == 'true'
         run: git push origin HEAD:master
 
       - name: Create Release
